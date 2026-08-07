@@ -2,11 +2,12 @@ from flask_cors import CORS
 from flask import Flask, jsonify, request
 from flask_sqlalchemy import SQLAlchemy
 from flask_jwt_extended import JWTManager, create_access_token, jwt_required, get_jwt_identity
-from datetime import datetime, date
+from datetime import datetime, date, timezone
 from flask_cors import CORS
 from werkzeug.security import generate_password_hash, check_password_hash
 from dotenv import load_dotenv
 from datetime import datetime
+from apscheduler.schedulers.background import BackgroundScheduler
 import os
 
 load_dotenv()
@@ -21,7 +22,7 @@ app.config['MAIL_USERNAME'] = 'afsaaiman33@gmail.com'
 app.config['MAIL_PASSWORD'] = 'fmtpnsokusskfhul'     
 
 mail = Mail(app)
-CORS(app)
+CORS(app, origins="http://localhost:5173", supports_credentials=True, allow_headers=["Content-Type", "Authorization"])
 app.config['SQLALCHEMY_DATABASE_URI'] = 'sqlite:///medicine_reminder.db'
 app.config['JWT_SECRET_KEY'] = os.getenv('JWT_SECRET_KEY', 'dev-secret-key-change-later')
 
@@ -35,7 +36,7 @@ class User(db.Model):
     name = db.Column(db.String(100), nullable=False)
     email = db.Column(db.String(120), unique=True, nullable=False)
     password_hash = db.Column(db.String(255), nullable=False)
-    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    created_at = db.Column(db.DateTime, default=datetime.now(timezone.utc))
 
     def to_dict(self):
         return {
@@ -52,10 +53,14 @@ class Medicine(db.Model):
     dosage = db.Column(db.String(50), nullable=False)
     frequency = db.Column(db.String(50), nullable=False)
     time_of_day = db.Column(db.String(100), nullable=False)
-    start_date = db.Column(db.DateTime, default=datetime.utcnow)
+    start_date = db.Column(db.DateTime, default=datetime.now(timezone.utc))
     end_date = db.Column(db.DateTime, nullable=True)
     notes = db.Column(db.String(255), nullable=True)
-    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    created_at = db.Column(db.DateTime, default=datetime.now(timezone.utc))
+    reminder_times = db.Column(db.String(200), nullable=True) 
+    stock_count = db.Column(db.Integer, nullable=True, default=0)
+    unit = db.Column(db.String(20), nullable=True)  # mg, ml, g, mcg
+    type = db.Column(db.String(20), nullable=True)  # Tablet, Capsule, Liquid, Cream, Injection
 
     def to_dict(self):
         return {
@@ -68,7 +73,11 @@ class Medicine(db.Model):
             "start_date": self.start_date.isoformat() if self.start_date else None,
             "end_date": self.end_date.isoformat() if self.end_date else None,
             "notes": self.notes,
-            "created_at": self.created_at.isoformat()
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+            "reminder_times": self.reminder_times,
+            "stock_count": self.stock_count,
+            "unit": self.unit,
+            "type": self.type
         }
 # --- MEDICATION HISTORY MODEL ---
 class MedicationHistory(db.Model):
@@ -183,6 +192,10 @@ def add_medicine():
     notes = data.get('notes')
     start_date = data.get('start_date')
     end_date = data.get('end_date')
+    reminder_times = data.get('reminder_times')
+    stock_count = data.get('stock_count')
+    unit = data.get('unit')
+    type = data.get('type')
 
     if not name or not dosage or not frequency or not time_of_day:
         return jsonify({"error": "Missing required fields"}), 400
@@ -204,8 +217,12 @@ def add_medicine():
         frequency=frequency,
         time_of_day=time_of_day,
         notes=notes,
-        start_date=start_date_obj or datetime.utcnow(),
-        end_date=end_date_obj
+        start_date=start_date_obj or datetime.now(timezone.utc),
+        end_date=end_date_obj,
+        reminder_times=reminder_times,
+        stock_count=stock_count or 0,
+        unit=unit,
+        type=type
     )
 
     db.session.add(new_medicine)
@@ -261,10 +278,14 @@ def delete_medicine(medicine_id):
     if not medicine:
         return jsonify({'message': 'Medicine not found!'}), 404
     
+    # Delete all history entries linked to this medicine
+    MedicationHistory.query.filter_by(medicine_id=medicine_id).delete()
+    
+    # Now delete the medicine
     db.session.delete(medicine)
     db.session.commit()
     
-    return jsonify({'message': 'Medicine deleted successfully!'}), 200
+    return jsonify({'message': 'Medicine and its history deleted successfully!'}), 200
 # --- GET TODAY'S SCHEDULE ---
 @app.route('/medicine/today', methods=['GET'])
 @jwt_required()
@@ -353,6 +374,88 @@ def get_medication_history():
         'history': result,
         'count': len(result)
     }), 200
+# --- AUTOMATIC REMINDER SCHEDULER ---
+def send_automatic_reminders():
+    with app.app_context():
+        now = datetime.now().strftime('%H:%M')
+        medicines = Medicine.query.all()
+        
+        for med in medicines:
+            if med.reminder_times:
+                times = med.reminder_times.split(',')
+                times = [t.strip() for t in times]
+                
+                if now in times:
+                    user = User.query.get(med.user_id)
+                    if user and user.email:
+                        try:
+                            msg = Message(
+                                subject=f'💊 Medicine Reminder: {med.name}',
+                                sender=app.config['MAIL_USERNAME'],
+                                recipients=[user.email],
+                                body=f"""
+                                Hello {user.name},
+                                
+                                It's time to take your medicine!
+                                
+                                💊 Medicine: {med.name}
+                                📊 Dosage: {med.dosage}
+                                ⏰ Frequency: {med.frequency}
+                                📝 Notes: {med.notes or 'No notes'}
+                                
+                                Please mark it as taken in your dashboard.
+                                
+                                Stay healthy! 🌟
+                                """
+                            )
+                            mail.send(msg)
+                            print(f"✅ Reminder sent to {user.email} for {med.name}")
+                        except Exception as e:
+                            print(f"❌ Error: {e}")
+
+# --- START SCHEDULER ---
+scheduler = BackgroundScheduler()
+scheduler.add_job(func=send_automatic_reminders, trigger="interval", minutes=1)
+scheduler.start()
+
+# --- REFILL ALERTS ---
+@app.route('/refill-alerts', methods=['GET'])
+@jwt_required()
+def refill_alerts():
+    user_id = get_jwt_identity()
+    medicines = Medicine.query.filter_by(user_id=int(user_id)).all()
+    alerts = []
+    for med in medicines:
+        if med.stock_count and med.stock_count < 5:
+            alerts.append({
+                "id": med.id,
+                "name": med.name,
+                "stock": med.stock_count,
+                "message": f"⚠️ {med.name} is low on stock ({med.stock_count} tablets left)"
+            })
+    return jsonify({"alerts": alerts, "count": len(alerts)})
+
+@app.route('/adherence', methods=['GET'])
+@jwt_required()
+def get_adherence():
+    user_id = get_jwt_identity()
+    
+    # Get all history for this user
+    history = MedicationHistory.query.filter_by(user_id=int(user_id)).all()
+    
+    total = len(history)
+    taken = len([h for h in history if h.status == 'taken'])
+    missed = len([h for h in history if h.status == 'missed'])
+    
+    adherence_percentage = round((taken / total) * 100) if total > 0 else 0
+    
+    return jsonify({
+        "total_doses": total,
+        "taken": taken,
+        "missed": missed,
+        "adherence_percentage": adherence_percentage
+    }), 200
+
 if __name__ == '__main__':
     with app.app_context():
         db.create_all()
